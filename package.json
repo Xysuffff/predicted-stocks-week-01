@@ -2,13 +2,13 @@
   "name": "predicted-stocks-week-01",
   "version": "1.0.0",
   "private": true,
-  "description": "Northstar Momentum — variance-aware intraday mean-reversion bot for the make.fun predicted-stocks-week-01 bounty",
+  "description": "Northstar Alpha — variance-filtered intraday mean-reversion bot for the make.fun predicted-stocks-week-01 bounty",
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "start": "node bot/bot.mjs",
-    "dry": "DRY_RUN=1 ONCE=1 node bot/bot.mjs"
+    "dry": "DRY_RUN=1 ONCE=1 FORCE_SESSION=1 node bot/bot.mjs"
   }
 }

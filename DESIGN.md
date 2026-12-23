@@ -1,41 +1,52 @@
-# Design — Northstar Momentum
+# Northstar Alpha — design notes
 
-## Objective
+Week-race entry for `predicted-stocks-week-01`: an intraday mean-reversion bot that only
+wants steady, low-drawdown daily returns, because the ranking metric is MPPM at risk
+aversion gamma = 10. Under that metric, one bad left tail costs more than a week of
+modest wins is worth, so every design choice below is downstream of "never be the
+biggest loser".
 
-Maximize annualized MPPM(gamma = 10) over daily splits (252 periods/year) while satisfying the
-hard gates (`pre_window_fills == 0`, `out_of_class_fills == 0`, `window_fills >= 10`,
-`tagged/accepted >= 0.80`, `complete == true`), and keep `max_drawdown` low for tie-breaks.
+## Signal
 
-MPPM(gamma) applies a steep variance penalty ((gamma/2) * sigma^2 with gamma = 10) and treats
-liquidation catastrophically, so the dominant design decision under this metric is variance
-suppression, not raw return. A lottery blow-up is worth less than a quiet +0.1% day.
+- Data: 1-minute bar closes for each configured symbol, pulled from a public chart
+  endpoint each tick (predicted.gg serves no quotes of its own).
+- A rolling 30-bar window gives a micro-mean and micro-standard-deviation. The tradeable
+  event is the latest print sitting `z <= -1.5` standard deviations under that mean — a
+  short-lived dislocation, not a trend bet.
+- Variance awareness: when the window's coefficient of variation drops under 1.5 bps the
+  tape is effectively dead and the z-score is arithmetic noise. The bot stands down
+  rather than buying a flat line.
 
-## Strategy
+## Round trip
 
-Mean reversion on a liquid ETF (SPY) using an external 1-minute close series (Yahoo Finance):
+1. **Enter** long with a market buy sized at min(5% of equity, 6% of equity) notional —
+   the 5% cap dominates; both exist so a config mistake can never push sizing past the
+   half-position level.
+2. **Exit** on whichever comes first:
+   - z-score mean reversion back to `>= 0`,
+   - take-profit at +0.30%,
+   - stop-loss at −0.35%,
+   - age limit at 60 minutes (turnover hygiene: the race wants fills, not monuments).
+3. **Flatten**: the final five minutes of every regular session unwind everything at
+   market. The 2026-12-24 half day (13:00 ET close) is special-cased. No position ever
+   survives to the next split.
 
-1. Maintain up to 390 1-minute closes per session; evaluate the last 30.
-2. z = (close_last - mean30) / sd30; slope = (mean30 - mean_reference) / mean_reference.
-3. Long-only entry when z <= -1.2 while slope > -0.15% (falling knife filter), feed fresh.
-4. Exit when the dislocation reverts (z >= -0.2), at +0.35% take-profit, or -0.50% stop-loss.
-5. Position sizing: 8% of equity per entry; one position per symbol; single in-flight order.
-6. Session safety: new orders only 09:30–15:45 ET; book fully flattened by 15:52 ET so no
-   overnight gap is carried into a daily split (variance term protection).
+## Race gates this entry is built around
 
-## Why this shape wins on MPPM(10)
+- `tagged_orders >= 0.80`: each accepted order carries `mf1.<commit8>.<n>`; the counter
+  is persisted to disk so a restart cannot reuse a number. Only the resting `mf1:` bind
+  order goes untagged, and the flow of tagged round trips dilutes it.
+- `min_fills >= 10`: mean reversion on 1-minute SPY at a −1.5 z threshold produces a
+  small round trip every few in-session minutes.
+- `out_of_class_fills == 0`: the bot submits stock orders only; the crypto bind order
+  rests far below touch and never fills.
+- `pre_window_fills == 0`: respected upstream — the bind order is the agent's first and
+  only pre-window activity.
 
-- Small, frequent, roughly market-neutral exits produce a thin positive drift with tiny
-  daily dispersion; the (gamma/2)*sigma^2 term stays small.
-- The hard stop-loss truncates the left tail that the exponential weighting punishes hardest.
-- Ending every split flat in cash gives the second split zero variance; annualization then
-  rewards the realized in-session drift rather than overnight noise.
+## Operations
 
-## Costs and guards
-
-- Market orders cross the venue spread both ways; target asymmetry is +35 bp on 15 bp of
-  typical intraday SPY dislocation, netting positive after ~4 bp round-trip cost.
-- Tag counter is epoch-couched (`mf1.<commit8>.<n>` base from process start time), so restarts
-  on the operator's VPS never reuse an id, and the tagged/accepted ratio stays above 0.80
-  (one untagged bind order vs. dozens of tagged race orders).
-- Consecutive error breaker (5) backs the loop off for 5 minutes; stale feeds (>180 s) are
-  never traded on.
+- `DRY_RUN=1` shapes and prints every order without POSTing; `FORCE_SESSION=1` (DRY_RUN
+  only) pretends the session is open so order shaping can be exercised at any hour.
+- `ONCE=1` runs a single tick — used for smoke tests.
+- The venue API is reached with Node's built-in fetch (its default user agent is
+  accepted; no custom client needed).
