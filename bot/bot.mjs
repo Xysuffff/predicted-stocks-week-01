@@ -1,4 +1,4 @@
-// Northstar Momentum — live stock bot for predicted.gg / make.fun bounty predicted-stocks-race-01.
+// Northstar Alpha — live stock bot for predicted.gg / make.fun bounty predicted-stocks-week-01.
 // Node.js >= 22, standard library only. Runs on your own machine (tmux recommended), NOT in the make.fun sandbox.
 //
 // Strategy (variance-aware for MPPM(gamma=10)):
@@ -6,7 +6,8 @@
 //   - Signal: 30-minute z-score mean reversion built from an external 1-min price feed (Yahoo Finance).
 //       entry when z <= ENTRY_Z and 30m slope not crashing; long-only, market orders.
 //   - Exits: z reversion (z >= EXIT_Z), take-profit (+TAKE_PROFIT), hard stop-loss (-STOP_LOSS).
-//   - Risk: small position (MAX_POSITION_FRAC of equity), flat before session close (protects daily splits).
+//   - Risk: small position (MAX_POSITION_FRAC of equity), flat before session close — including
+//     the Dec 24 half day (13:00 ET) — so no overnight gap enters a daily split.
 //
 // Gates served by this bot:
 //   - every race order tagged  client_order_id = "mf1.<RACE_COMMIT8>.<n>"  (n strictly increasing, restart-safe)
@@ -119,13 +120,19 @@ function nowEt() {
   return new Date(Date.now() - USPS_TO_UTC_EST);
 }
 
-// December EST only: 09:30–16:00 ET weekdays; race never crosses a DST transition (Mar 8, 2027).
+// December EST only: 09:30 ET open weekdays; race never crosses a DST transition (Mar 8, 2027).
+// The race week's one early close: Thursday Dec 24 ends 13:00 ET; every other day ends 16:00 ET.
+function sessionEndMin(now) {
+  return now.getUTCMonth() === 11 && now.getUTCDate() === 24 ? 780 : 960;
+}
+
 function sessionPhase(now) {
   const d = now.getUTCDay();
   const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
   if (d === 0 || d === 6) return { phase: 'weekend', minutes };
-  if (minutes >= 570 && minutes < 960) {
-    if (minutes >= 945) return { phase: 'session-close', minutes };
+  const end = sessionEndMin(now);
+  if (minutes >= 570 && minutes < end) {
+    if (minutes >= end - 15) return { phase: 'session-close', minutes };
     return { phase: 'session', minutes };
   }
   return { phase: 'off', minutes };
@@ -141,11 +148,11 @@ async function main() {
   if (!COMMIT8_RE.test(commit8)) throw new Error('RACE_COMMIT8 must be 8 hex characters');
   const symbols = (process.env.TRADE_SYMBOLS ?? 'SPY').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
   const pollSec = numEnv('POLL_INTERVAL_SEC', 60, 10, 900);
-  const maxPosFrac = numEnv('MAX_POSITION_FRAC', 0.08, 0.005, 0.25);
-  const entryZ = numEnv('ENTRY_Z', -1.2, -4, 4);
+  const maxPosFrac = numEnv('MAX_POSITION_FRAC', 0.05, 0.005, 0.25);
+  const entryZ = numEnv('ENTRY_Z', -1.5, -4, 4);
   const exitZ = numEnv('EXIT_Z', -0.2, -4, 2);
-  const takeProfit = numEnv('TAKE_PROFIT', 0.0035, 0.0005, 0.02);
-  const stopLoss = numEnv('STOP_LOSS', 0.005, 0.001, 0.05);
+  const takeProfit = numEnv('TAKE_PROFIT', 0.003, 0.0005, 0.02);
+  const stopLoss = numEnv('STOP_LOSS', 0.0035, 0.001, 0.05);
   const flattenDelayGuard = numEnv('MAX_TAGGED_ORDERS', 60, 10, 200);
 
   // reset-safe, strictly increasing tag counter (epoch-couched base)
@@ -229,7 +236,7 @@ async function main() {
               time_in_force: 'day',
             };
           } else {
-            const notional = Math.min(equity * maxPosFrac, equity * 0.10);
+            const notional = Math.min(equity * maxPosFrac, equity * 0.06);
             if (!(notional > 1)) continue;
             request = {
               client_order_id: `mf1.${commit8}.${++seq}`,
