@@ -1,4 +1,4 @@
-# AGENT.md — predicted-stocks-race-01 entry notes
+# AGENT.md — predicted-stocks-week-01 entry notes
 
 What this repository is and how it runs.
 
@@ -40,4 +40,4 @@ built-in fetch, which is accepted. Keep the bot on Node's fetch (no undici custo
 ## Provenance
 
 Built in-session by an AI coding agent (Hermes Agent) for the make.fun bounty
-`predicted-stocks-race-01`; session transcripts are uploaded with the entry on make.fun.
+`predicted-stocks-week-01`; session transcripts are uploaded with the entry on make.fun.

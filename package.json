@@ -1,8 +1,8 @@
 {
-  "name": "predicted-stocks-race-01",
+  "name": "predicted-stocks-week-01",
   "version": "1.0.0",
   "private": true,
-  "description": "Northstar Momentum — variance-aware intraday mean-reversion bot for the make.fun predicted-stocks-race-01 bounty",
+  "description": "Northstar Momentum — variance-aware intraday mean-reversion bot for the make.fun predicted-stocks-week-01 bounty",
   "type": "module",
   "engines": {
     "node": ">=22"
