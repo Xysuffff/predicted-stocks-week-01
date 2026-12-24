@@ -39,8 +39,13 @@
 //   DAY_LOSS_STOP       equity loss from day start that flattens and halts, default -0.008
 //   POLL_INTERVAL_SEC   tick period, default 25 (accepted range 20-30)
 //   FEED_STALE_SEC      feed age beyond which entries are blocked, default 60
+//   FEED_FLATTEN_SEC    feed age with an open position that forces a flatten, default 300
 //   DRY_RUN=1           shape and log orders, POST nothing
 //   ONCE=1              run one tick and exit
+//
+// SPY intraday return gate: last 1-minute close divided by the previous regular-session close
+// (the final 1-minute close printed before today's open) minus 1 — never Yahoo's
+// meta.chartPreviousClose, which is the close before the whole 5-day window.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -222,6 +227,24 @@ function dislocation(bars, window, minLiveBars) {
   return { price, z: (price - mean) / sd, ageMs };
 }
 
+/**
+ * Split a 5-day bar series into today's session bars ("live") and everything before today
+ * ("hist"), and return the previous regular-session close = the final 1-minute close printed
+ * before today's open. That close — never Yahoo's meta.chartPreviousClose, which is the close
+ * before the whole 5-day window and produces nonsense returns — is the denominator for the
+ * SPY intraday return gate.
+ */
+function splitBars(bars, ts) {
+  const today = shiftedDate(ts);
+  const live = [];
+  const hist = [];
+  for (const b of bars) {
+    if (shiftedDate(new Date(b.t)) === today) live.push({ ...b, live: true });
+    else hist.push({ ...b, live: false });
+  }
+  return { live, hist, prevClose: hist.length ? hist[hist.length - 1].c : null };
+}
+
 function planOrder(tag, symbol, side, qty, notional) {
   const body = {
     client_order_id: tag,
@@ -256,6 +279,16 @@ async function tick(ctx) {
   const equity = Number(account.equity);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('equity unavailable from /v1/account');
 
+  const book = await apiGet('/v1/positions', ctx.key);
+  const held = new Map();
+  for (const row of book.items ?? []) {
+    held.set(String(row.symbol), {
+      qty: Number(row.qty ?? 0),
+      mark: row.mark_price != null ? Number(row.mark_price) : null,
+      avg: row.avg_entry_price != null ? Number(row.avg_entry_price) : null,
+    });
+  }
+
   // Day guards (restart-safe: the day anchor persists in state).
   if (ctx.state.get('day') !== today) {
     ctx.state.set('day', today);
@@ -268,27 +301,28 @@ async function tick(ctx) {
   const dayStartEquity = Number(ctx.state.get('dayStartEquity', equity));
   const dayReturn = (equity - dayStartEquity) / dayStartEquity;
   let haltReason = ctx.state.get('haltReason', null);
+  let guardHit = null;
   if (!haltReason && dayReturn >= ctx.dayProfitLock) {
-    haltReason = `profit-lock dayReturn=${(dayReturn * 100).toFixed(2)}%`;
-    log(`daily guard HIT: ${haltReason} — locking profit, no more entries`);
-    ctx.state.set('haltReason', haltReason);
+    guardHit = `profit-lock dayReturn=${(dayReturn * 100).toFixed(2)}%`;
   }
   if (!haltReason && dayReturn <= ctx.dayLossStop) {
-    haltReason = `loss-stop dayReturn=${(dayReturn * 100).toFixed(2)}%`;
-    log(`daily guard HIT: ${haltReason} — flattening, no more entries`);
+    guardHit = `loss-stop dayReturn=${(dayReturn * 100).toFixed(2)}%`;
+  }
+  if (guardHit) {
+    haltReason = guardHit;
+    log(`daily guard HIT: ${haltReason} — flattening open positions, then no more entries`);
     ctx.state.set('haltReason', haltReason);
   }
-  log(`equity=${equity.toFixed(2)} dayReturn=${(dayReturn * 100).toFixed(3)}%`);
-
-  const book = await apiGet('/v1/positions', ctx.key);
-  const held = new Map();
-  for (const row of book.items ?? []) {
-    held.set(String(row.symbol), {
-      qty: Number(row.qty ?? 0),
-      mark: row.mark_price != null ? Number(row.mark_price) : null,
-      avg: row.avg_entry_price != null ? Number(row.avg_entry_price) : null,
-    });
+  // A guard (or a halt carried across a restart) always flattens first, every tick, until flat.
+  if (haltReason) {
+    for (const [symbol, pos] of held) {
+      if (!(pos.qty > 0)) continue;
+      const tag = `mf1.${ctx.commit8}.${ctx.counter.next()}`;
+      const body = planOrder(tag, symbol, 'sell', pos.qty, null);
+      await place(ctx, tag, symbol, body, `daily-guard flatten (${haltReason})`);
+    }
   }
+  log(`equity=${equity.toFixed(2)} dayReturn=${(dayReturn * 100).toFixed(3)}%`);
 
   // End-of-session sweep: unwind everything while the closing print is still liquid.
   if (phase === 'closing') {
@@ -304,30 +338,25 @@ async function tick(ctx) {
   const primary = ctx.state.get('fallbackActive', false) ? ctx.fallbackSymbol : ctx.primary;
   const fallback = ctx.state.get('fallbackActive', false) ? ctx.primary : ctx.fallbackSymbol;
 
-  // SPY intraday return gate: freshest SPY close vs its previous session close.
-  const spy = await loadBars('SPY');
-  const spyLast = spy.bars[spy.bars.length - 1]?.c ?? null;
-  const spyReturn = spyLast != null && spy.prevClose
-    ? (spyLast - spy.prevClose) / spy.prevClose
+  // SPY intraday return gate: freshest SPY close vs the previous regular-session close.
+  const spyFeed = await loadBars('SPY');
+  const spySplit = splitBars(spyFeed.bars, now);
+  const spyLast = spySplit.live.length ? spySplit.live[spySplit.live.length - 1].c : null;
+  const spyReturn = spyLast != null && spySplit.prevClose
+    ? (spyLast - spySplit.prevClose) / spySplit.prevClose
     : null;
   if (spyReturn == null) {
     log('SPY intraday return unavailable — entries blocked this tick');
   } else {
-    log(`SPY intraday return ${(spyReturn * 100).toFixed(3)}% (floor ${(ctx.spyMinReturn * 100).toFixed(2)}%)`);
+    log(`SPY intraday return ${(spyReturn * 100).toFixed(3)}% (last ${spyLast} vs prev session close ${spySplit.prevClose}; floor ${(ctx.spyMinReturn * 100).toFixed(2)}%)`);
   }
 
   for (const symbol of [primary, fallback]) {
     const pos = held.get(symbol) ?? { qty: 0, mark: null, avg: null };
     const feed = await loadBars(symbol);
     // Mark bars from today's own regular session as "live" for the warmup gate.
-    const openMin = 9 * 60 + 30;
-    let closeMin = today === '2026-12-24' ? HALF_DAY_EARLY_CLOSE_MIN : 16 * 60;
-    const live = feed.bars.filter((b) => {
-      const { minuteOfDay } = etClock(new Date(b.t));
-      return shiftedDate(new Date(b.t)) === today && minuteOfDay >= openMin && minuteOfDay < closeMin;
-    }).map((b) => ({ ...b, live: true }));
-    const hist = feed.bars.filter((b) => shiftedDate(new Date(b.t)) !== today).map((b) => ({ ...b, live: false }));
-    const bars = [...hist.slice(-ctx.window), ...live];
+    const { live: liveBars, hist, prevClose } = splitBars(feed.bars, now);
+    const bars = [...hist.slice(-ctx.window), ...liveBars];
     const snap = dislocation(bars, ctx.window, ctx.warmupLiveBars);
     if (!snap) {
       log(`${symbol}: warming up — window ${bars.length}/${ctx.window}, live-today bars ${bars.filter((b) => b.live).length}/${ctx.warmupLiveBars}`);
@@ -343,6 +372,7 @@ async function tick(ctx) {
       const opened = ctx.state.get('openedAt', {});
       const aged = opened[symbol] && now.getTime() - opened[symbol] > ctx.maxHoldMs;
       const exitReason =
+        snap.ageMs > ctx.flattenSec * 1000 ? `feed-stale-flatten age=${(snap.ageMs / 1000).toFixed(0)}s` :
         snap.z >= ctx.exitZ ? `z-revert z=${snap.z.toFixed(2)}` :
         pnl >= ctx.takeProfit ? `take-profit pnl=${(pnl * 100).toFixed(2)}%` :
         pnl <= -ctx.stopLoss ? `stop-loss pnl=${(pnl * 100).toFixed(2)}%` :
@@ -447,6 +477,7 @@ const ctx = {
   dayProfitLock: numEnv('DAY_PROFIT_LOCK', 0.012, 0.0005, 0.05),
   dayLossStop: numEnv('DAY_LOSS_STOP', -0.008, -0.05, -0.0005),
   staleSec: numEnv('FEED_STALE_SEC', 60, 10, 600),
+  flattenSec: numEnv('FEED_FLATTEN_SEC', 300, 30, 1800),
   dryRun: process.env.DRY_RUN === '1',
   forced: process.env.FORCE_SESSION === '1',
   once: process.env.ONCE === '1',
